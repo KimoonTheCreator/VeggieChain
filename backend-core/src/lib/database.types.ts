@@ -84,6 +84,7 @@ export interface Database {
           pod_timestamp: string | null;
           pod_signed_at?: string | null;
           pod_signature_data?: string | null;
+          sales_recorded?: boolean;
           return_requested?: boolean;
           return_reason?: string | null;
           return_requested_at?: string | null;
@@ -111,6 +112,7 @@ export interface Database {
           pod_timestamp?: string | null;
           pod_signed_at?: string | null;
           pod_signature_data?: string | null;
+          sales_recorded?: boolean;
           return_requested?: boolean;
           return_reason?: string | null;
           return_requested_at?: string | null;
@@ -316,6 +318,17 @@ export interface Database {
           p_grade_b_kg: number;
           p_pouches_per_kg?: number;
           p_processed_product_id?: string;
+        };
+        Returns: Json;
+      };
+      confirm_order_pod: {
+        Args: {
+          p_order_id: string;
+          p_pod_timestamp: string;
+          p_pod_signed_at: string;
+          p_pod_signature_data: string | null;
+          p_recorded_date: string;
+          p_is_weekend: boolean;
         };
         Returns: Json;
       };

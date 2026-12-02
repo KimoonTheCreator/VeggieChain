@@ -109,6 +109,7 @@ export interface SalesHistoryRecord {
 export interface ForecastResult {
   commodityId: string;
   commodityName: string;
+  unitLabel?: string;
   currentStockKg: number;
   predictedDemandKg: number;
   safetyBufferKg: number;

@@ -95,10 +95,11 @@ alter table public.orders
 alter table public.purchase_orders
   alter column total_amount type bigint;
 
--- POD real timestamp, signature archive, and return tracking on orders
+-- POD real timestamp, signature archive, sales history flag, and return tracking on orders
 alter table public.orders
   add column if not exists pod_signed_at timestamptz,
   add column if not exists pod_signature_data text,
+  add column if not exists sales_recorded boolean not null default false,
   add column if not exists return_requested boolean not null default false,
   add column if not exists return_reason text,
   add column if not exists return_requested_at timestamptz;
@@ -370,7 +371,8 @@ begin
 end;
 $$;
 
--- 6c. Atomic checkout: lock stock -> validate -> deduct -> ledger -> order -> sales_history -> bundle resync
+-- 6c. Atomic checkout: lock stock -> validate -> deduct -> ledger -> order -> bundle resync
+--     (sales_history is recorded upon POD signature via confirm_order_pod)
 create or replace function public.checkout_order(
   p_order_id text,
   p_buyer_mode text,
@@ -501,33 +503,13 @@ begin
     null
   );
 
-  -- Record actual commodity demand (with PRD-004 expanded to component kg) into sales_history
-  for v_ded in select product_id, qty from _vc_ded order by product_id loop
-    insert into public.sales_history (
-      recorded_date, commodity_id, sold_b2c_kg, sold_b2b_kg, total_demand_kg, weather_condition, is_weekend
-    ) values (
-      p_recorded_date,
-      v_ded.product_id,
-      case when p_buyer_mode = 'B2C' then v_ded.qty else 0 end,
-      case when p_buyer_mode = 'B2B' then v_ded.qty else 0 end,
-      v_ded.qty,
-      'cerah',
-      p_is_weekend
-    )
-    on conflict (commodity_id, recorded_date) do update set
-      sold_b2c_kg = public.sales_history.sold_b2c_kg + excluded.sold_b2c_kg,
-      sold_b2b_kg = public.sales_history.sold_b2b_kg + excluded.sold_b2b_kg,
-      total_demand_kg = round((public.sales_history.sold_b2c_kg + excluded.sold_b2c_kg + public.sales_history.sold_b2b_kg + excluded.sold_b2b_kg)::numeric, 2),
-      is_weekend = excluded.is_weekend,
-      updated_at = now();
-  end loop;
-
   v_bundle := public.sync_bundle_stock('PRD-004');
 
   return jsonb_build_object(
     'orderId', p_order_id,
     'totalAmount', v_total,
-    'bundleCapacity', v_bundle
+    'bundleCapacity', v_bundle,
+    'salesRecorded', false
   );
 end;
 $$;
@@ -721,15 +703,128 @@ begin
 end;
 $$;
 
+-- 6f. Atomic POD confirmation: lock order -> mark COMPLETED + archive signature -> record sales_history
+create or replace function public.confirm_order_pod(
+  p_order_id text,
+  p_pod_timestamp text,
+  p_pod_signed_at timestamptz,
+  p_pod_signature_data text,
+  p_recorded_date date,
+  p_is_weekend boolean
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_order public.orders%rowtype;
+  v_item record;
+  v_recorded_count integer := 0;
+begin
+  select * into v_order
+  from public.orders
+  where id = p_order_id
+  for update;
+
+  if not found then
+    raise exception 'ORDER_NOT_FOUND: Order % tidak ditemukan', p_order_id;
+  end if;
+
+  if v_order.status = 'COMPLETED' then
+    raise exception 'ORDER_ALREADY_COMPLETED: Order % sudah selesai dan POD sudah ditandatangani', p_order_id;
+  end if;
+
+  if v_order.status <> 'ARRIVED_PENDING_POD' then
+    raise exception 'INVALID_ORDER_STATUS: Order % berstatus %; POD hanya bisa ditandatangani setelah kurir tiba', p_order_id, v_order.status;
+  end if;
+
+  update public.orders
+  set
+    status = 'COMPLETED',
+    status_label = 'Selesai • POD Terarsip',
+    pod_signed = true,
+    pod_timestamp = p_pod_timestamp,
+    pod_signed_at = p_pod_signed_at,
+    pod_signature_data = p_pod_signature_data,
+    sales_recorded = true
+  where id = p_order_id;
+
+  -- Record actual realized demand into sales_history upon POD confirmation
+  -- (expands PRD-004 virtual bundle to fresh components; falls back to product name lookup for legacy orders)
+  if not coalesce(v_order.sales_recorded, false)
+     and v_order.items is not null
+     and jsonb_typeof(v_order.items) = 'array' then
+    for v_item in
+      with raw_items as (
+        select
+          coalesce(
+            nullif(trim(elem->>'productId'), ''),
+            (select p.id from public.products p where p.name = (elem->>'name') limit 1)
+          ) as product_id,
+          coalesce((elem->>'qty')::numeric, 0) as qty
+        from jsonb_array_elements(v_order.items) as elem
+      ),
+      expanded as (
+        select r.product_id, r.qty
+        from raw_items r
+        where r.product_id is not null and r.product_id <> 'PRD-004' and r.qty > 0
+        union all
+        select comp.id as product_id, r.qty * comp.per_krat as qty
+        from raw_items r
+        cross join (values ('PRD-001', 10), ('PRD-002', 8), ('PRD-005', 7)) as comp(id, per_krat)
+        where r.product_id = 'PRD-004' and r.qty > 0
+      ),
+      aggregated as (
+        select e.product_id, round(sum(e.qty)::numeric, 2) as qty
+        from expanded e
+        join public.products p on p.id = e.product_id
+        group by e.product_id
+      )
+      select product_id, qty from aggregated order by product_id
+    loop
+      insert into public.sales_history (
+        recorded_date, commodity_id, sold_b2c_kg, sold_b2b_kg, total_demand_kg, weather_condition, is_weekend
+      ) values (
+        p_recorded_date,
+        v_item.product_id,
+        case when v_order.buyer_mode = 'B2C' then v_item.qty else 0 end,
+        case when v_order.buyer_mode = 'B2B' then v_item.qty else 0 end,
+        v_item.qty,
+        'cerah',
+        p_is_weekend
+      )
+      on conflict (commodity_id, recorded_date) do update set
+        sold_b2c_kg = round((public.sales_history.sold_b2c_kg + excluded.sold_b2c_kg)::numeric, 2),
+        sold_b2b_kg = round((public.sales_history.sold_b2b_kg + excluded.sold_b2b_kg)::numeric, 2),
+        total_demand_kg = round((public.sales_history.sold_b2c_kg + excluded.sold_b2c_kg + public.sales_history.sold_b2b_kg + excluded.sold_b2b_kg)::numeric, 2),
+        is_weekend = excluded.is_weekend,
+        updated_at = now();
+
+      v_recorded_count := v_recorded_count + 1;
+    end loop;
+  end if;
+
+  return jsonb_build_object(
+    'orderId', p_order_id,
+    'podTimestamp', p_pod_timestamp,
+    'recordedDate', p_recorded_date,
+    'salesRecordedItems', v_recorded_count
+  );
+end;
+$$;
+
 -- Restrict RPC execution to service_role only (prevent anonymous RPC invocation)
 revoke all on function public.sync_bundle_stock(text) from public, anon, authenticated;
 revoke all on function public.adjust_product_stock(text, integer, text) from public, anon, authenticated;
 revoke all on function public.checkout_order(text, text, text, text, text, bigint, jsonb, date, boolean) from public, anon, authenticated;
 revoke all on function public.issue_purchase_order(text, text) from public, anon, authenticated;
 revoke all on function public.complete_qc_grading(text, integer, integer, integer, text) from public, anon, authenticated;
+revoke all on function public.confirm_order_pod(text, text, timestamptz, text, date, boolean) from public, anon, authenticated;
 
 grant execute on function public.sync_bundle_stock(text) to service_role;
 grant execute on function public.adjust_product_stock(text, integer, text) to service_role;
 grant execute on function public.checkout_order(text, text, text, text, text, bigint, jsonb, date, boolean) to service_role;
 grant execute on function public.issue_purchase_order(text, text) to service_role;
 grant execute on function public.complete_qc_grading(text, integer, integer, integer, text) to service_role;
+grant execute on function public.confirm_order_pod(text, text, timestamptz, text, date, boolean) to service_role;

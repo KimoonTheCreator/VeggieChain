@@ -85,6 +85,7 @@ export const OpsApp: React.FC<OpsAppProps> = ({
   >('hujan_sedang');
   const [isHolidayWeek, setIsHolidayWeek] = useState<boolean>(true);
   const [customNote, setCustomNote] = useState<string>('');
+  const [submittedNote, setSubmittedNote] = useState<string>('');
   const [aiForecast, setAiForecast] = useState<ForecastResult | null>(null);
   const [isLoadingAi, setIsLoadingAi] = useState<boolean>(false);
   const [forecastTrigger, setForecastTrigger] = useState<number>(0);
@@ -103,7 +104,13 @@ export const OpsApp: React.FC<OpsAppProps> = ({
     isHolidayWeek ? 1.25 : 1.0
   );
 
-  const forecast = aiForecast || fallbackForecast;
+  // Hindari menampilkan hasil prediksi komoditas sebelumnya saat sedang memuat komoditas baru.
+  const activeAiForecast =
+    aiForecast && aiForecast.commodityId === selectedProduct.id ? aiForecast : null;
+  const forecast = activeAiForecast || fallbackForecast;
+  const isFallbackMode =
+    !isLoadingAi &&
+    (forecast.aiModel === 'statistical-fallback' || forecast.aiModel === 'local-fallback');
 
   // Rekomendasi pengadaan boleh dikoreksi Ops (mis. ada pembeli besar yang belum
   // tercatat). Nilai awal selalu mengikuti hasil prediksi, lalu bisa diubah.
@@ -124,14 +131,20 @@ export const OpsApp: React.FC<OpsAppProps> = ({
   const restockEdited = restockQty !== forecast.recommendedRestockKg;
 
   // Riwayat penjualan diambil dari /state, bukan dari respons AI, supaya
-  // pembelian pembeli langsung terlihat setelah refreshState tanpa menunggu
+  // pesanan yang selesai POD langsung terlihat setelah refreshState tanpa menunggu
   // DeepSeek selesai (atau tetap tampil kalau AI gagal).
   const recentHistory = [...salesHistory]
     .filter((row) => row.commodity_id === selectedProduct.id)
-    .sort((a, b) => b.recorded_date.localeCompare(a.recorded_date))
+    .sort(
+      (a, b) =>
+        b.recorded_date.localeCompare(a.recorded_date) || Number(b.id) - Number(a.id)
+    )
     .slice(0, 5);
   const historyRows =
     recentHistory.length > 0 ? recentHistory : forecast.recentHistory ?? [];
+  const historySignature = recentHistory
+    .map((row) => `${row.id}:${row.recorded_date}:${row.total_demand_kg}`)
+    .join('|');
 
   useEffect(() => {
     let cancelled = false;
@@ -141,7 +154,7 @@ export const OpsApp: React.FC<OpsAppProps> = ({
         commodityId: selectedCommodityId,
         weatherCondition,
         isHolidayWeek,
-        customNote,
+        customNote: submittedNote,
       })
       .then((res) => {
         if (!cancelled) setAiForecast(res);
@@ -156,7 +169,15 @@ export const OpsApp: React.FC<OpsAppProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [selectedCommodityId, weatherCondition, isHolidayWeek, products, forecastTrigger]);
+  }, [
+    selectedCommodityId,
+    weatherCondition,
+    isHolidayWeek,
+    submittedNote,
+    selectedProduct.stockKg,
+    historySignature,
+    forecastTrigger,
+  ]);
 
   const pendingQcPos = purchaseOrders.filter(
     (po) => po.status === 'HARVEST_SENT_TO_QC'
@@ -235,8 +256,18 @@ export const OpsApp: React.FC<OpsAppProps> = ({
                     Estimasi kebutuhan stok 7 hari ke depan
                   </p>
                 </div>
-                <span className="px-2.5 py-1 rounded-lg bg-emerald-50 text-[#117a37] border border-emerald-200/70 text-[10px] font-bold">
-                  {isLoadingAi ? 'Menghitung...' : 'Prediksi Adaptif'}
+                <span
+                  className={`px-2.5 py-1 rounded-lg border text-[10px] font-bold ${
+                    isFallbackMode
+                      ? 'bg-amber-50 text-amber-800 border-amber-200/80'
+                      : 'bg-emerald-50 text-[#117a37] border-emerald-200/70'
+                  }`}
+                >
+                  {isLoadingAi
+                    ? 'Menghitung...'
+                    : isFallbackMode
+                      ? 'Mode Statistik'
+                      : 'Prediksi AI'}
                 </span>
               </div>
 
@@ -307,12 +338,22 @@ export const OpsApp: React.FC<OpsAppProps> = ({
                     type="text"
                     value={customNote}
                     onChange={(e) => setCustomNote(e.target.value)}
-                    placeholder="Contoh: Ada pesanan katering acara 80 kg..."
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        setSubmittedNote(customNote.trim());
+                        setForecastTrigger((n) => n + 1);
+                      }
+                    }}
+                    maxLength={300}
+                    placeholder={`Contoh: Ada pesanan katering acara 80 ${forecastUnit}...`}
                     className="flex-1 text-xs bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-slate-800"
                   />
                   <button
                     type="button"
-                    onClick={() => setForecastTrigger((n) => n + 1)}
+                    onClick={() => {
+                      setSubmittedNote(customNote.trim());
+                      setForecastTrigger((n) => n + 1);
+                    }}
                     className="px-3 py-2 rounded-xl bg-[#117a37] text-white text-xs font-bold cursor-pointer"
                   >
                     Analisis
@@ -391,10 +432,11 @@ export const OpsApp: React.FC<OpsAppProps> = ({
                     {forecast.oneOffExcludedCount ?? 1} transaksi besar tidak dijadikan patokan
                   </p>
                   <p className="leading-relaxed">
-                    Pembelian {Number(forecast.oneOffExcludedKg).toLocaleString('id-ID')} kg
-                    hanya terjadi sekali, jadi tidak dipakai menghitung permintaan harian
-                    (patokan tetap {forecast.baselineDailyKg ?? '-'} kg/hari). Stok tetap
-                    berkurang, sehingga kebutuhan pasokan tambahan mengikuti sisa stok.
+                    Pembelian {Number(forecast.oneOffExcludedKg).toLocaleString('id-ID')}{' '}
+                    {forecastUnit} hanya terjadi sekali, jadi tidak dipakai menghitung
+                    permintaan harian (patokan tetap {forecast.baselineDailyKg ?? '-'}{' '}
+                    {forecastUnit}/hari). Stok tetap berkurang, sehingga kebutuhan pasokan
+                    tambahan mengikuti sisa stok.
                   </p>
                 </div>
               )}
@@ -412,10 +454,11 @@ export const OpsApp: React.FC<OpsAppProps> = ({
                       >
                         <span>{row.recorded_date}</span>
                         <span>
-                          B2C: {row.sold_b2c_kg}kg • B2B: {row.sold_b2b_kg}kg
+                          B2C: {row.sold_b2c_kg} {forecastUnit} • B2B: {row.sold_b2b_kg}{' '}
+                          {forecastUnit}
                         </span>
                         <span className="font-bold text-slate-800">
-                          Total {row.total_demand_kg} kg
+                          Total {row.total_demand_kg} {forecastUnit}
                         </span>
                       </div>
                     ))}

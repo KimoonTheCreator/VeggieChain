@@ -54,5 +54,5 @@ menghapus data yang sudah ada) dan menambahkan:
   pada `orders`, serta tabel `stock_movements`, `app_settings`, dan
   `order_returns`
 - Row Level Security (RLS) pada seluruh tabel publik
-- Fungsi RPC atomik (`checkout_order`, `issue_purchase_order`,
+- Fungsi RPC atomik (`checkout_order`, `confirm_order_pod`, `issue_purchase_order`,
   `complete_qc_grading`, `adjust_product_stock`, `sync_bundle_stock`)

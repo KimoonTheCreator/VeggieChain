@@ -5,8 +5,11 @@ import { HTTPException } from 'hono/http-exception';
 import { randomInt } from 'node:crypto';
 import dotenv from 'dotenv';
 import { supabase } from './lib/supabase.js';
-import type { Database } from './lib/database.types.js';
-import { generateAiDemandForecast } from './services/aiForecast.js';
+import type { Database, OrderItemJson } from './lib/database.types.js';
+import {
+  generateAiDemandForecast,
+  type WeatherCondition,
+} from './services/aiForecast.js';
 
 dotenv.config();
 
@@ -81,7 +84,8 @@ function throwRpcError(error: SupabaseError, what: string): never {
     if (
       tag === 'PRODUCT_NOT_FOUND' ||
       tag === 'PLAN_NOT_FOUND' ||
-      tag === 'PO_NOT_FOUND'
+      tag === 'PO_NOT_FOUND' ||
+      tag === 'ORDER_NOT_FOUND'
     ) {
       throw new HTTPException(404, { message: cleanMsg });
     }
@@ -92,7 +96,9 @@ function throwRpcError(error: SupabaseError, what: string): never {
       tag === 'PLAN_NOT_CONFIRMED' ||
       tag === 'INVALID_PLAN_STATUS' ||
       tag === 'PO_ALREADY_QC' ||
-      tag === 'INVALID_PO_STATUS'
+      tag === 'INVALID_PO_STATUS' ||
+      tag === 'ORDER_ALREADY_COMPLETED' ||
+      tag === 'INVALID_ORDER_STATUS'
     ) {
       throw new HTTPException(409, { message: cleanMsg });
     }
@@ -199,6 +205,97 @@ const BUNDLE_RECIPE: Readonly<Record<string, number>> = {
 };
 const POUCHES_PER_KG_GRADE_B = 2;
 const PROCESSED_GRADE_B_PRODUCT_ID = 'PRD-003';
+const VALID_WEATHER_CONDITIONS = new Set<WeatherCondition>([
+  'cerah',
+  'hujan_sedang',
+  'hujan_lebat',
+]);
+
+// Melacak order yang terlanjur dicatat ke sales_history saat checkout oleh RPC
+// checkout_order versi lama (sebelum migrasi confirm_order_pod dijalankan ulang)
+// agar tidak tercatat dua kali saat POD ditandatangani di proses yang sama.
+const checkoutPreRecordedOrders = new Set<string>();
+
+async function recordOrderSalesHistoryFallback(
+  buyerMode: 'B2C' | 'B2B',
+  items: OrderItemJson[],
+  recordedDate: string,
+  isWeekend: boolean
+): Promise<number> {
+  if (!Array.isArray(items) || items.length === 0) return 0;
+
+  const needsNameLookup = items.some((item) => !item.productId && item.name);
+  let nameToId = new Map<string, string>();
+  if (needsNameLookup) {
+    const { data: allProducts } = await supabase.from('products').select('id, name');
+    if (allProducts) {
+      nameToId = new Map(allProducts.map((p) => [p.name, p.id]));
+    }
+  }
+
+  const aggregated = new Map<string, number>();
+  for (const item of items) {
+    const qty = Number(item?.qty ?? 0);
+    if (!Number.isFinite(qty) || qty <= 0) continue;
+    const resolvedId =
+      (typeof item.productId === 'string' && item.productId.trim()) ||
+      nameToId.get(item.name) ||
+      '';
+    if (!resolvedId) continue;
+
+    if (resolvedId === BUNDLE_PRODUCT_ID) {
+      for (const [compId, perKrat] of Object.entries(BUNDLE_RECIPE)) {
+        aggregated.set(compId, (aggregated.get(compId) ?? 0) + qty * perKrat);
+      }
+    } else {
+      aggregated.set(resolvedId, (aggregated.get(resolvedId) ?? 0) + qty);
+    }
+  }
+
+  let recordedCount = 0;
+  for (const [commodityId, rawQty] of aggregated.entries()) {
+    const qty = Math.round(rawQty * 100) / 100;
+    const addB2c = buyerMode === 'B2C' ? qty : 0;
+    const addB2b = buyerMode === 'B2B' ? qty : 0;
+
+    const { data: existing, error: readErr } = await supabase
+      .from('sales_history')
+      .select('sold_b2c_kg, sold_b2b_kg, weather_condition')
+      .eq('commodity_id', commodityId)
+      .eq('recorded_date', recordedDate)
+      .maybeSingle();
+
+    if (readErr) {
+      console.error(`[POD sales_history] Gagal baca ${commodityId}: ${readErr.message}`);
+      continue;
+    }
+
+    const nextB2c = Math.round((Number(existing?.sold_b2c_kg ?? 0) + addB2c) * 100) / 100;
+    const nextB2b = Math.round((Number(existing?.sold_b2b_kg ?? 0) + addB2b) * 100) / 100;
+    const nextTotal = Math.round((nextB2c + nextB2b) * 100) / 100;
+
+    const { error: upsertErr } = await supabase.from('sales_history').upsert(
+      {
+        recorded_date: recordedDate,
+        commodity_id: commodityId,
+        sold_b2c_kg: nextB2c,
+        sold_b2b_kg: nextB2b,
+        total_demand_kg: nextTotal,
+        weather_condition: existing?.weather_condition || 'cerah',
+        is_weekend: isWeekend,
+      },
+      { onConflict: 'commodity_id,recorded_date' }
+    );
+
+    if (upsertErr) {
+      console.error(`[POD sales_history] Gagal simpan ${commodityId}: ${upsertErr.message}`);
+      continue;
+    }
+    recordedCount += 1;
+  }
+
+  return recordedCount;
+}
 
 function deriveBundleStock(products: Array<{ id: string; stock_kg: number | null }>): number {
   let capacity = Number.POSITIVE_INFINITY;
@@ -392,14 +489,26 @@ app.patch('/api/v1/settings/peak-season', async (c) => {
 // 2. Endpoint DeepSeek AI Demand Forecasting
 app.post('/api/v1/forecast/predict', async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-  const commodityId = String(body.commodityId ?? 'PRD-001');
+  const commodityId = String(body.commodityId ?? 'PRD-001').trim();
+  if (!commodityId) badRequest('commodityId wajib diisi');
+  if (commodityId === BUNDLE_PRODUCT_ID) {
+    badRequest('Paket B2B (PRD-004) adalah bundling virtual; pilih komoditas komponennya untuk prediksi.');
+  }
+
+  const rawWeather = body.weatherCondition ?? 'hujan_sedang';
+  if (typeof rawWeather !== 'string' || !VALID_WEATHER_CONDITIONS.has(rawWeather as WeatherCondition)) {
+    badRequest("weatherCondition harus 'cerah', 'hujan_sedang', atau 'hujan_lebat'");
+  }
+  const weatherCondition = rawWeather as WeatherCondition;
+  const customNote =
+    typeof body.customNote === 'string' ? body.customNote.trim().slice(0, 300) : '';
 
   try {
     const result = await generateAiDemandForecast({
       commodityId,
-      weatherCondition: (body.weatherCondition as 'cerah' | 'hujan_sedang' | 'hujan_lebat') || 'hujan_sedang',
+      weatherCondition,
       isHolidayWeek: Boolean(body.isHolidayWeek),
-      customNote: typeof body.customNote === 'string' ? body.customNote : '',
+      customNote,
     });
     return c.json(result);
   } catch (err) {
@@ -513,9 +622,13 @@ app.post('/api/v1/orders', async (c) => {
 
     if (!error) {
       const result = (typeof data === 'object' && data !== null ? data : {}) as Record<string, unknown>;
+      const createdId = String(result.orderId ?? orderId);
+      if (result.salesRecorded !== false) {
+        checkoutPreRecordedOrders.add(createdId);
+      }
       return c.json({
         success: true,
-        orderId: result.orderId ?? orderId,
+        orderId: createdId,
         totalAmount: result.totalAmount,
         bundleCapacity: result.bundleCapacity,
       });
@@ -565,7 +678,7 @@ app.patch('/api/v1/orders/:id/advance', async (c) => {
   return c.json({ success: true, changed: true, status: next.status });
 });
 
-// 7. Konfirmasi Tanda Tangan Digital POD (validasi status + arsipkan tanda tangan & timestamptz)
+// 7. Konfirmasi Tanda Tangan Digital POD + catat penjualan aktual ke sales_history secara atomik
 app.post('/api/v1/orders/:id/pod', async (c) => {
   const id = c.req.param('id');
   const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
@@ -582,9 +695,43 @@ app.post('/api/v1/orders/:id/pod', async (c) => {
     signatureDataUrl = raw;
   }
 
+  const nowIso = new Date().toISOString();
+  const formattedTs = formatWibTimestamp(nowIso);
+  const recordedDate = wibIsoDate();
+  const isWeekend = isWeekendIso(recordedDate);
+
+  const { data: rpcData, error: rpcErr } = await supabase.rpc('confirm_order_pod', {
+    p_order_id: id,
+    p_pod_timestamp: formattedTs,
+    p_pod_signed_at: nowIso,
+    p_pod_signature_data: signatureDataUrl,
+    p_recorded_date: recordedDate,
+    p_is_weekend: isWeekend,
+  });
+
+  if (!rpcErr) {
+    checkoutPreRecordedOrders.delete(id);
+    const result = (typeof rpcData === 'object' && rpcData !== null ? rpcData : {}) as Record<string, unknown>;
+    return c.json({
+      success: true,
+      podTimestamp: result.podTimestamp ?? formattedTs,
+      recordedDate: result.recordedDate ?? recordedDate,
+      salesRecordedItems: result.salesRecordedItems ?? 0,
+    });
+  }
+
+  // Fallback jika migrasi confirm_order_pod belum dijalankan di Supabase SQL Editor
+  if (rpcErr.code !== 'PGRST202') {
+    throwRpcError(rpcErr, 'Simpan POD');
+  }
+
+  console.warn(
+    `[Supabase] RPC confirm_order_pod belum terpasang; menggunakan fallback update POD + sales_history. Jalankan ulang migrasi ${MIGRATION_PATH}.`
+  );
+
   const { data: order, error: readErr } = await supabase
     .from('orders')
-    .select('id, status')
+    .select('id, status, buyer_mode, items')
     .eq('id', id)
     .maybeSingle();
   if (readErr) throw new HTTPException(502, { message: `Ambil order gagal: ${readErr.message}` });
@@ -596,9 +743,6 @@ app.post('/api/v1/orders/:id/pod', async (c) => {
   if (order.status !== 'ARRIVED_PENDING_POD') {
     conflict(`Order ${id} berstatus ${order.status}; POD hanya bisa ditandatangani setelah kurir tiba`);
   }
-
-  const nowIso = new Date().toISOString();
-  const formattedTs = formatWibTimestamp(nowIso);
 
   const { data, error } = await supabase
     .from('orders')
@@ -626,7 +770,22 @@ app.post('/api/v1/orders/:id/pod', async (c) => {
     conflict(`Status order ${id} berubah saat menandatangani POD. Muat ulang lalu coba lagi.`);
   }
 
-  return c.json({ success: true, podTimestamp: formattedTs });
+  let salesRecordedItems = 0;
+  if (!checkoutPreRecordedOrders.delete(id)) {
+    salesRecordedItems = await recordOrderSalesHistoryFallback(
+      order.buyer_mode === 'B2B' ? 'B2B' : 'B2C',
+      Array.isArray(order.items) ? order.items : [],
+      recordedDate,
+      isWeekend
+    );
+  }
+
+  return c.json({
+    success: true,
+    podTimestamp: formattedTs,
+    recordedDate,
+    salesRecordedItems,
+  });
 });
 
 // 7b. Ajukan Klaim Retur QC untuk pesanan yang tiba / selesai
